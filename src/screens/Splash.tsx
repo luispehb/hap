@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext'
 import { LoadingScreen } from '../components/LoadingScreen'
@@ -18,7 +18,10 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 
 export function Splash() {
   const navigate = useNavigate()
+  const location = useLocation()
   const { user, profile, loading, error, retryAuth } = useAuth()
+  const from = (location.state as { from?: unknown } | null)?.from
+  const returnTo = typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') ? from : '/feed'
 
   const [email, setEmail] = useState('')
   const [otpSent, setOtpSent] = useState(false)
@@ -31,9 +34,9 @@ export function Splash() {
 
   useEffect(() => {
     if (loading) return
-    if (user && profile) navigate('/feed', { replace: true })
+    if (user && profile) navigate(returnTo, { replace: true })
     else if (user && !profile) navigate('/onboarding', { replace: true })
-  }, [user, profile, loading, navigate])
+  }, [user, profile, loading, navigate, returnTo])
 
   // Tiene sesión pero el perfil aún no llegó de Supabase → esperar
   if (loading && user) return (
