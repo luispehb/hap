@@ -2,8 +2,7 @@ import { useState, useEffect, useMemo, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { FunctionsHttpError } from '@supabase/supabase-js'
 import {
-  AreaChart, Area, BarChart, Bar,
-  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
@@ -145,6 +144,32 @@ function formatDateTime(dateStr: string): string {
 function pct(value: number, total: number): string {
   if (total === 0) return '0%'
   return `${Math.round((value / total) * 100)}%`
+}
+
+const TEST_CITIES = new Set(['test', 'workflow city', 'zzz no plans', 'yyy other city'])
+const TEST_NAME_RE = /\b(workflow|grader|tester)\b|^other profile$/i
+
+function isTestAccount(u: { display_name: string; current_city: string | null; email: string | null }): boolean {
+  return TEST_CITIES.has((u.current_city ?? '').trim().toLowerCase())
+    || TEST_NAME_RE.test(u.display_name.trim())
+    || /@(guerrillamail|guerrillamailblock|mailinator)\./i.test(u.email ?? '')
+}
+
+const CITY_ALIASES: Record<string, string> = { cdmx: 'Ciudad de México', 'mexico city': 'Ciudad de México', 'ciudad de mexico': 'Ciudad de México' }
+
+function normalizeCity(city: string | null): string {
+  const trimmed = (city ?? '').trim()
+  if (!trimmed) return 'Sin ciudad'
+  return CITY_ALIASES[trimmed.toLowerCase()] ?? trimmed
+}
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000
+
+function weekStart(ts: number): number {
+  const d = new Date(ts)
+  d.setHours(0, 0, 0, 0)
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7))
+  return d.getTime()
 }
 
 async function getFunctionErrorMessage(error: unknown): Promise<string> {
@@ -307,7 +332,7 @@ export function Admin() {
   const [now] = useState(() => Date.now())
 
   // Analytics
-  const [weeklyData, setWeeklyData] = useState<WeekBucket[]>([])
+  const [hideTestAccounts, setHideTestAccounts] = useState(true)
 
   // Activity
   const [activityFeed, setActivityFeed] = useState<ActivityEvent[]>([])
@@ -381,27 +406,6 @@ export function Admin() {
       setConnections(connsData)
       setMessageCount(res9.count ?? 0)
       setRatingCount(res10.count ?? 0)
-
-      // Build weekly buckets (last 8 weeks)
-      const buckets = new Map<string, WeekBucket>()
-      const getWeek = (dateStr: string) => {
-        const d = new Date(dateStr)
-        const day = d.getDay()
-        d.setDate(d.getDate() - day)
-        return d.toISOString().slice(0, 10)
-      }
-      const ensureBucket = (w: string) => {
-        if (!buckets.has(w)) buckets.set(w, { week: w, users: 0, plans: 0, connections: 0 })
-        return buckets.get(w)!
-      }
-      users.forEach(u => { ensureBucket(getWeek(u.created_at)).users++ })
-      plansData.forEach(p => { ensureBucket(getWeek(p.created_at)).plans++ })
-      connsData.forEach(c => { ensureBucket(getWeek(c.connected_at)).connections++ })
-      const sortedBuckets = [...buckets.entries()]
-        .sort((a, b) => a[0].localeCompare(b[0]))
-        .slice(-8)
-        .map(([, v]) => ({ ...v, week: new Date(v.week).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }) }))
-      setWeeklyData(sortedBuckets)
 
       // Build activity feed from loaded data
       const events: ActivityEvent[] = []
@@ -644,6 +648,77 @@ export function Admin() {
 
     return [...cities.values()].sort((a, b) => (b.pending + b.users + b.plans) - (a.pending + a.users + a.plans)).slice(0, 6)
   }, [activePlans, allUsers, participantsByPlan])
+
+  const testAccountCount = useMemo(() => allUsers.filter(isTestAccount).length, [allUsers])
+
+  const analytics = useMemo(() => {
+    const users = hideTestAccounts ? allUsers.filter(u => !isTestAccount(u)) : allUsers
+    const ids = new Set(users.map(u => u.id))
+    const scopedPlans = plans.filter(p => ids.has(p.creator_id))
+    const scopedParticipants = participants.filter(p => ids.has(p.user_id) && p.status !== 'cancelled')
+    const scopedConnections = connections.filter(c => ids.has(c.user_a_id) && ids.has(c.user_b_id))
+    const mutual = scopedConnections.filter(c => c.user_a_wants_connect && c.user_b_wants_connect)
+
+    const weekly: WeekBucket[] = []
+    const timestamps = [
+      ...users.map(u => u.created_at),
+      ...scopedPlans.map(p => p.created_at),
+      ...scopedConnections.map(c => c.connected_at),
+    ].map(t => new Date(t).getTime())
+    if (timestamps.length > 0) {
+      const index = new Map<number, WeekBucket>()
+      for (let w = weekStart(Math.min(...timestamps)); w <= weekStart(now); w = weekStart(w + WEEK_MS + 12 * 60 * 60 * 1000)) {
+        const bucket = { week: new Date(w).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }), users: 0, plans: 0, connections: 0 }
+        index.set(w, bucket)
+        weekly.push(bucket)
+      }
+      const bump = (t: string, key: 'users' | 'plans' | 'connections') => {
+        const bucket = index.get(weekStart(new Date(t).getTime()))
+        if (bucket) bucket[key]++
+      }
+      users.forEach(u => bump(u.created_at, 'users'))
+      scopedPlans.forEach(p => bump(p.created_at, 'plans'))
+      scopedConnections.forEach(c => bump(c.connected_at, 'connections'))
+    }
+
+    const lastSignup = users.reduce((max, u) => Math.max(max, new Date(u.created_at).getTime()), 0)
+    const daysSinceSignup = lastSignup ? Math.floor((now - lastSignup) / (24 * 60 * 60 * 1000)) : null
+    const upcoming = scopedPlans.filter(p => p.status !== 'cancelled' && new Date(p.scheduled_at).getTime() >= now).length
+    const mindsetPending = users.filter(u => u.mindset_approved === null).length
+
+    const funnel = [
+      { label: 'Registrados', value: users.length },
+      { label: 'Miembro activo', value: users.filter(u => u.membership_status === 'active').length },
+      { label: 'Mindset aprobado', value: users.filter(u => u.mindset_approved === true).length },
+      { label: 'Creó un plan', value: new Set(scopedPlans.map(p => p.creator_id)).size },
+      { label: 'Se unió a un plan', value: new Set(scopedParticipants.map(p => p.user_id)).size },
+      { label: 'Conexión mutua', value: new Set(mutual.flatMap(c => [c.user_a_id, c.user_b_id])).size },
+    ]
+
+    const cityCounts = users.reduce<Record<string, number>>((acc, u) => {
+      const city = normalizeCity(u.current_city)
+      acc[city] = (acc[city] ?? 0) + 1
+      return acc
+    }, {})
+    const cities = Object.entries(cityCounts).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([city, count]) => ({ city, count }))
+
+    const alerts: { tone: 'bad' | 'warn'; text: string }[] = []
+    if (daysSinceSignup != null && daysSinceSignup >= 14) alerts.push({ tone: 'bad', text: `${daysSinceSignup} días sin registros nuevos` })
+    if (upcoming === 0) alerts.push({ tone: 'bad', text: 'No hay planes próximos: el feed está vacío para quien entre hoy' })
+    if (mindsetPending > 0) alerts.push({ tone: 'warn', text: `${mindsetPending} perfiles con mindset sin revisar` })
+    if (inviteCodes.length > 0 && !inviteCodes.some(i => i.used)) alerts.push({ tone: 'warn', text: `${inviteCodes.length} invites generados y ninguno usado` })
+
+    return {
+      users, weekly, funnel, cities, alerts, daysSinceSignup, upcoming, mindsetPending,
+      new7: users.filter(u => now - new Date(u.created_at).getTime() < WEEK_MS).length,
+      new30: users.filter(u => now - new Date(u.created_at).getTime() < 30 * 24 * 60 * 60 * 1000).length,
+      plansCount: scopedPlans.length,
+      pastPlans: scopedPlans.filter(p => new Date(p.scheduled_at).getTime() < now).length,
+      mutualCount: mutual.length,
+      socialShared: mutual.filter(c => c.social_shared).length,
+      connectionsCount: scopedConnections.length,
+    }
+  }, [allUsers, connections, hideTestAccounts, inviteCodes, now, participants, plans])
 
   function toggleSort(col: SortColumn) {
     if (sortColumn === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc')
@@ -1453,79 +1528,86 @@ export function Admin() {
 
               {/* ── Analytics section ── */}
               {activeSection === 'analytics' && (() => {
-                const activeNow = allUsers.filter(u => {
-                  const created = new Date(u.created_at).getTime()
-                  return Date.now() - created < 7 * 24 * 60 * 60 * 1000
-                }).length
-                const active30 = allUsers.filter(u => {
-                  const created = new Date(u.created_at).getTime()
-                  return Date.now() - created < 30 * 24 * 60 * 60 * 1000
-                }).length
-                const convRate = inviteCodes.length > 0 ? Math.round((inviteCodes.filter(i => i.used).length / inviteCodes.length) * 100) : 0
-                const connectionRate = totalUsers > 1 ? Math.round((connections.filter(c => c.user_a_wants_connect && c.user_b_wants_connect).length / (totalUsers / 2)) * 100) : 0
-
-                const cityDist = Object.entries(
-                  allUsers.reduce<Record<string, number>>((acc, u) => {
-                    const c = u.current_city || 'Otra'
-                    acc[c] = (acc[c] ?? 0) + 1
-                    return acc
-                  }, {})
-                ).sort((a, b) => b[1] - a[1]).slice(0, 7).map(([city, count]) => ({ city, count }))
+                const a = analytics
+                const registered = a.funnel[0].value
+                const usedInvites = inviteCodes.filter(i => i.used).length
 
                 return (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+                    {/* Test account toggle */}
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <p style={{ fontSize: 12, color: '#6F695F' }}>
+                        {a.users.length} usuarios reales{hideTestAccounts && testAccountCount > 0 ? ` · ${testAccountCount} cuentas de prueba excluidas` : ''}
+                      </p>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#1A1A1A', cursor: 'pointer' }}>
+                        <input type="checkbox" checked={hideTestAccounts} onChange={e => setHideTestAccounts(e.target.checked)} />
+                        Excluir cuentas de prueba
+                      </label>
+                    </div>
+
+                    {/* Health alerts */}
+                    {a.alerts.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                        {a.alerts.map(alert => (
+                          <div
+                            key={alert.text}
+                            style={{
+                              padding: '10px 14px', borderRadius: 10, fontSize: 13, fontWeight: 600,
+                              background: alert.tone === 'bad' ? '#FFF1F1' : '#FFF7E8',
+                              color: alert.tone === 'bad' ? '#A32D2D' : '#854F0B',
+                              border: `1px solid ${alert.tone === 'bad' ? '#F6CFCF' : '#F2DDB4'}`,
+                            }}
+                          >
+                            {alert.text}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
                     {/* KPI row */}
                     <div className="grid grid-cols-4 gap-3">
-                      <OpsCard title="Nuevos (7d)" value={activeNow.toString()} sub="usuarios registrados esta semana" tone={activeNow > 0 ? 'good' : 'neutral'} />
-                      <OpsCard title="Nuevos (30d)" value={active30.toString()} sub="usuarios registrados este mes" tone="blue" />
-                      <OpsCard title="Invite conversion" value={`${convRate}%`} sub={`${inviteCodes.filter(i => i.used).length} de ${inviteCodes.length} códigos usados`} tone={convRate > 50 ? 'good' : convRate > 20 ? 'warn' : 'bad'} />
-                      <OpsCard title="Connection rate" value={`${connectionRate}%`} sub="usuarios con al menos una conexión mutual" tone={connectionRate > 30 ? 'good' : 'warn'} />
+                      <OpsCard
+                        title="Último registro"
+                        value={a.daysSinceSignup == null ? '—' : a.daysSinceSignup === 0 ? 'hoy' : `${a.daysSinceSignup}d`}
+                        sub={`${a.new7} nuevos en 7 días · ${a.new30} en 30 días`}
+                        tone={a.daysSinceSignup == null ? 'neutral' : a.daysSinceSignup >= 14 ? 'bad' : a.daysSinceSignup >= 7 ? 'warn' : 'good'}
+                      />
+                      <OpsCard title="Planes próximos" value={a.upcoming.toString()} sub={`${a.plansCount} planes creados en total`} tone={a.upcoming > 0 ? 'good' : 'bad'} />
+                      <OpsCard title="Mindset sin revisar" value={a.mindsetPending.toString()} sub={`de ${registered} usuarios registrados`} tone={a.mindsetPending > 0 ? 'warn' : 'good'} />
+                      <OpsCard title="Invites usados" value={`${usedInvites}/${inviteCodes.length}`} sub={`${pct(usedInvites, inviteCodes.length)} conversión`} tone={usedInvites > 0 ? 'good' : 'warn'} />
                     </div>
 
                     {/* Growth chart */}
-                    <Panel title="Crecimiento semanal" sub="usuarios nuevos · planes creados · conexiones">
-                      {weeklyData.length < 2 ? (
-                        <p style={{ fontSize: 13, color: '#B0AA9E' }}>Aún no hay suficientes datos históricos.</p>
+                    <Panel title="Actividad por semana" sub="registros · planes creados · conexiones, incluyendo semanas sin actividad">
+                      {a.weekly.length === 0 ? (
+                        <p style={{ fontSize: 13, color: '#B0AA9E' }}>Aún no hay datos.</p>
                       ) : (
-                        <ResponsiveContainer width="100%" height={220}>
-                          <AreaChart data={weeklyData} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
-                            <defs>
-                              <linearGradient id="gUsers" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#4A90D9" stopOpacity={0.25} />
-                                <stop offset="95%" stopColor="#4A90D9" stopOpacity={0} />
-                              </linearGradient>
-                              <linearGradient id="gPlans" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#639922" stopOpacity={0.25} />
-                                <stop offset="95%" stopColor="#639922" stopOpacity={0} />
-                              </linearGradient>
-                              <linearGradient id="gConns" x1="0" y1="0" x2="0" y2="1">
-                                <stop offset="5%" stopColor="#854F0B" stopOpacity={0.2} />
-                                <stop offset="95%" stopColor="#854F0B" stopOpacity={0} />
-                              </linearGradient>
-                            </defs>
-                            <CartesianGrid strokeDasharray="3 3" stroke="#F0EDE8" />
-                            <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
-                            <YAxis tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
-                            <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E8E4DC', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }} />
-                            <Area type="monotone" dataKey="users" name="Usuarios" stroke="#4A90D9" strokeWidth={2} fill="url(#gUsers)" dot={false} />
-                            <Area type="monotone" dataKey="plans" name="Planes" stroke="#639922" strokeWidth={2} fill="url(#gPlans)" dot={false} />
-                            <Area type="monotone" dataKey="connections" name="Conexiones" stroke="#854F0B" strokeWidth={2} fill="url(#gConns)" dot={false} />
-                          </AreaChart>
+                        <ResponsiveContainer width="100%" height={240}>
+                          <BarChart data={a.weekly} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
+                            <CartesianGrid strokeDasharray="3 3" stroke="#F0EDE8" vertical={false} />
+                            <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} minTickGap={16} />
+                            <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
+                            <Tooltip cursor={{ fill: '#F5F4F1' }} contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E8E4DC', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }} />
+                            <Legend wrapperStyle={{ fontSize: 12 }} />
+                            <Bar dataKey="users" name="Registros" fill="#4A90D9" radius={[3, 3, 0, 0]} />
+                            <Bar dataKey="plans" name="Planes" fill="#639922" radius={[3, 3, 0, 0]} />
+                            <Bar dataKey="connections" name="Conexiones" fill="#C98A2B" radius={[3, 3, 0, 0]} />
+                          </BarChart>
                         </ResponsiveContainer>
                       )}
                     </Panel>
 
                     {/* City distribution */}
                     <div className="grid grid-cols-2 gap-4">
-                      <Panel title="Distribución por ciudad" sub="usuarios activos por destino">
-                        {cityDist.length === 0 ? (
+                      <Panel title="Usuarios por ciudad" sub="ciudades normalizadas (CDMX = Ciudad de México)">
+                        {a.cities.length === 0 ? (
                           <p style={{ fontSize: 13, color: '#B0AA9E' }}>Sin datos.</p>
                         ) : (
-                          <ResponsiveContainer width="100%" height={200}>
-                            <BarChart data={cityDist} layout="vertical" margin={{ top: 0, right: 8, left: 0, bottom: 0 }}>
+                          <ResponsiveContainer width="100%" height={Math.max(160, a.cities.length * 30)}>
+                            <BarChart data={a.cities} layout="vertical" margin={{ top: 0, right: 8, left: 0, bottom: 0 }}>
                               <CartesianGrid strokeDasharray="3 3" stroke="#F0EDE8" horizontal={false} />
-                              <XAxis type="number" tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
-                              <YAxis type="category" dataKey="city" tick={{ fontSize: 11, fill: '#1A1A1A' }} tickLine={false} axisLine={false} width={90} />
+                              <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
+                              <YAxis type="category" dataKey="city" tick={{ fontSize: 11, fill: '#1A1A1A' }} tickLine={false} axisLine={false} width={110} />
                               <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E8E4DC' }} />
                               <Bar dataKey="count" name="Usuarios" fill="#4A90D9" radius={[0, 4, 4, 0]} />
                             </BarChart>
@@ -1533,15 +1615,9 @@ export function Admin() {
                         )}
                       </Panel>
 
-                      <Panel title="Embudo de activación" sub="de registro hasta conexión">
+                      <Panel title="Embudo de activación" sub="usuarios únicos en cada etapa, % sobre registrados">
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 8 }}>
-                          {[
-                            { label: 'Registrados', value: totalUsers, pctOfTotal: 100 },
-                            { label: 'Con mindset aprobado', value: approvedUsers, pctOfTotal: totalUsers > 0 ? Math.round(approvedUsers / totalUsers * 100) : 0 },
-                            { label: 'Miembros activos', value: activeMembers, pctOfTotal: totalUsers > 0 ? Math.round(activeMembers / totalUsers * 100) : 0 },
-                            { label: 'Con invitación', value: invitedUsers, pctOfTotal: totalUsers > 0 ? Math.round(invitedUsers / totalUsers * 100) : 0 },
-                            { label: 'Con conexión mutual', value: mutualConnections, pctOfTotal: totalUsers > 0 ? Math.round(mutualConnections / totalUsers * 100) : 0 },
-                          ].map(row => (
+                          {a.funnel.map(step => ({ ...step, pctOfTotal: registered > 0 ? Math.round(step.value / registered * 100) : 0 })).map(row => (
                             <div key={row.label}>
                               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#1A1A1A', marginBottom: 4 }}>
                                 <span>{row.label}</span>
@@ -1559,10 +1635,10 @@ export function Admin() {
                     {/* Engagement metrics */}
                     <Panel title="Engagement" sub="señales de calidad de la comunidad">
                       <div className="grid grid-cols-4 gap-3">
-                        <StatCard label="planes / usuario" value={totalUsers > 0 ? (plans.length / totalUsers).toFixed(2) : '0'} sub="promedio de planes por miembro" />
-                        <StatCard label="mensajes totales" value={messageCount.toString()} sub={`${connections.length > 0 ? (messageCount / connections.length).toFixed(1) : '0'} por conexión`} />
-                        <StatCard label="ratings dados" value={ratingCount.toString()} sub={`${plans.filter(p => new Date(p.scheduled_at).getTime() < now).length} planes completados`} />
-                        <StatCard label="social sharing" value={`${pct(socialSharedConnections, mutualConnections)}`} sub={`${socialSharedConnections} de ${mutualConnections} conexiones mutuas`} />
+                        <StatCard label="planes / usuario" value={registered > 0 ? (a.plansCount / registered).toFixed(2) : '0'} sub="promedio de planes por miembro" />
+                        <StatCard label="mensajes totales" value={messageCount.toString()} sub="todas las cuentas" />
+                        <StatCard label="ratings dados" value={ratingCount.toString()} sub={`${a.pastPlans} planes ya pasados · todas las cuentas`} />
+                        <StatCard label="social sharing" value={pct(a.socialShared, a.mutualCount)} sub={`${a.socialShared} de ${a.mutualCount} conexiones mutuas`} />
                       </div>
                     </Panel>
                   </div>
