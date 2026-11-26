@@ -1,12 +1,16 @@
 import { useState, useEffect, useMemo, type ReactNode } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { FunctionsHttpError } from '@supabase/supabase-js'
+import {
+  AreaChart, Area, BarChart, Bar,
+  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+} from 'recharts'
 import { useAuth } from '../contexts/AuthContext'
 import { supabase } from '../lib/supabase'
 
 const ADMIN_USER_ID = 'aeef7b13-4e49-4c3d-a8d8-372dc5566d22'
 
-type ActiveSection = 'overview' | 'mindset' | 'memberships' | 'users' | 'plans' | 'connections' | 'invites'
+type ActiveSection = 'overview' | 'mindset' | 'memberships' | 'users' | 'plans' | 'connections' | 'invites' | 'analytics' | 'activity' | 'notifications'
 type ActiveFilter = 'todos' | 'approve' | 'review' | 'doubt'
 
 interface PendingProfile {
@@ -94,6 +98,24 @@ interface AdminConnection {
   social_shared: boolean
   connected_at: string
 }
+
+interface ActivityEvent {
+  id: string
+  type: 'user_joined' | 'plan_created' | 'plan_joined' | 'connection_made' | 'mindset_approved' | 'invite_used'
+  user_name: string
+  detail: string
+  ts: string
+}
+
+interface WeekBucket {
+  week: string
+  users: number
+  plans: number
+  connections: number
+}
+
+interface NotifTarget { label: string; value: string }
+interface NotifStatus { type: 'idle' | 'sending' | 'sent' | 'error'; message?: string }
 
 const POSITIVE_TAGS = new Set(['curioso', 'reflexivo', 'viajero real', 'growth mindset', 'empático', 'creativo'])
 const NEGATIVE_TAGS = new Set(['superficial', 'genérico', 'respuesta corta', 'copy-paste sospechoso'])
@@ -253,6 +275,9 @@ const SECTION_META: Record<ActiveSection, { title: string; sub: string }> = {
   plans: { title: 'Planes', sub: 'supply, ocupación y próximos encuentros' },
   connections: { title: 'Conexiones', sub: 'señales de matching, dobles opt-in y social sharing' },
   invites: { title: 'Invite codes', sub: 'códigos disponibles, usados y crecimiento por invitación' },
+  analytics: { title: 'Analytics', sub: 'crecimiento, retención y tendencias históricas' },
+  activity: { title: 'Activity feed', sub: 'últimas acciones en la plataforma en tiempo real' },
+  notifications: { title: 'Notificaciones', sub: 'enviar emails o mensajes a usuarios de la plataforma' },
 }
 
 export function Admin() {
@@ -280,6 +305,18 @@ export function Admin() {
   const [activeFilter, setActiveFilter] = useState<ActiveFilter>('todos')
   const [reanalyzingId, setReanalyzingId] = useState<string | null>(null)
   const [now] = useState(() => Date.now())
+
+  // Analytics
+  const [weeklyData, setWeeklyData] = useState<WeekBucket[]>([])
+
+  // Activity
+  const [activityFeed, setActivityFeed] = useState<ActivityEvent[]>([])
+
+  // Notifications
+  const [notifTarget, setNotifTarget] = useState<NotifTarget>({ label: 'Todos los usuarios', value: 'all' })
+  const [notifSubject, setNotifSubject] = useState('')
+  const [notifBody, setNotifBody] = useState('')
+  const [notifStatus, setNotifStatus] = useState<NotifStatus>({ type: 'idle' })
 
   const isAdmin = profile?.user_id === ADMIN_USER_ID
 
@@ -330,16 +367,68 @@ export function Admin() {
         .from('ratings')
         .select('id', { count: 'exact', head: true }),
     ]).then(([res1, res2, res3, res4, res5, res6, res7, res8, res9, res10]) => {
+      const users = res4.data ?? []
+      const plansData = res6.data ?? []
+      const connsData = res8.data ?? []
+
       setProfiles(res1.data ?? [])
       setMindsetProfiles(res2.data ?? [])
       setTotalUsers(res3.count ?? 0)
-      setAllUsers(res4.data ?? [])
+      setAllUsers(users)
       setInviteCodes(res5.data ?? [])
-      setPlans(res6.data ?? [])
+      setPlans(plansData)
       setParticipants(res7.data ?? [])
-      setConnections(res8.data ?? [])
+      setConnections(connsData)
       setMessageCount(res9.count ?? 0)
       setRatingCount(res10.count ?? 0)
+
+      // Build weekly buckets (last 8 weeks)
+      const buckets = new Map<string, WeekBucket>()
+      const getWeek = (dateStr: string) => {
+        const d = new Date(dateStr)
+        const day = d.getDay()
+        d.setDate(d.getDate() - day)
+        return d.toISOString().slice(0, 10)
+      }
+      const ensureBucket = (w: string) => {
+        if (!buckets.has(w)) buckets.set(w, { week: w, users: 0, plans: 0, connections: 0 })
+        return buckets.get(w)!
+      }
+      users.forEach(u => { ensureBucket(getWeek(u.created_at)).users++ })
+      plansData.forEach(p => { ensureBucket(getWeek(p.created_at)).plans++ })
+      connsData.forEach(c => { ensureBucket(getWeek(c.connected_at)).connections++ })
+      const sortedBuckets = [...buckets.entries()]
+        .sort((a, b) => a[0].localeCompare(b[0]))
+        .slice(-8)
+        .map(([, v]) => ({ ...v, week: new Date(v.week).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' }) }))
+      setWeeklyData(sortedBuckets)
+
+      // Build activity feed from loaded data
+      const events: ActivityEvent[] = []
+      users.slice(0, 20).forEach(u => events.push({
+        id: `u-${u.id}`, type: 'user_joined',
+        user_name: u.display_name, detail: u.current_city || 'ciudad desconocida', ts: u.created_at,
+      }))
+      plansData.slice(0, 20).forEach(p => {
+        const creator = users.find(u => u.id === p.creator_id)
+        events.push({
+          id: `p-${p.id}`, type: 'plan_created',
+          user_name: creator?.display_name ?? '—', detail: p.title, ts: p.created_at,
+        })
+      })
+      connsData.slice(0, 20).forEach(c => {
+        const a = users.find(u => u.id === c.user_a_id)
+        const b = users.find(u => u.id === c.user_b_id)
+        if (c.user_a_wants_connect && c.user_b_wants_connect) {
+          events.push({
+            id: `c-${c.id}`, type: 'connection_made',
+            user_name: a?.display_name ?? '—', detail: `con ${b?.display_name ?? '—'}`, ts: c.connected_at,
+          })
+        }
+      })
+      events.sort((a, b) => new Date(b.ts).getTime() - new Date(a.ts).getTime())
+      setActivityFeed(events.slice(0, 50))
+
       setLoading(false)
     })
   }, [isAdmin])
@@ -410,6 +499,27 @@ export function Admin() {
       return
     }
     setAllUsers(prev => prev.filter(u => u.id !== profileId))
+  }
+
+  const handleSendNotification = async () => {
+    if (!notifSubject.trim() || !notifBody.trim()) return
+    setNotifStatus({ type: 'sending' })
+    try {
+      const { error } = await supabase.functions.invoke('send-notification', {
+        body: { target: notifTarget.value, subject: notifSubject, body: notifBody }
+      })
+      if (error) {
+        const msg = await getFunctionErrorMessage(error)
+        setNotifStatus({ type: 'error', message: msg })
+      } else {
+        setNotifStatus({ type: 'sent', message: `Notificación enviada a ${notifTarget.label}` })
+        setNotifSubject('')
+        setNotifBody('')
+        setTimeout(() => setNotifStatus({ type: 'idle' }), 4000)
+      }
+    } catch (err) {
+      setNotifStatus({ type: 'error', message: String(err) })
+    }
   }
 
   const handleMindsetReject = async (profileId: string) => {
@@ -606,6 +716,13 @@ export function Admin() {
           <NavItem label="Invite codes" active={activeSection === 'invites'} onClick={() => setActiveSection('invites')} />
           <NavItem label="Planes activos" active={activeSection === 'plans'} onClick={() => setActiveSection('plans')} />
           <NavItem label="Conexiones" active={activeSection === 'connections'} onClick={() => setActiveSection('connections')} />
+
+          <p className="text-[10px] font-bold uppercase tracking-widest text-muted px-2 mb-2 mt-5">
+            INSIGHTS
+          </p>
+          <NavItem label="Analytics" active={activeSection === 'analytics'} onClick={() => setActiveSection('analytics')} />
+          <NavItem label="Activity feed" active={activeSection === 'activity'} onClick={() => setActiveSection('activity')} />
+          <NavItem label="Notificaciones" active={activeSection === 'notifications'} onClick={() => setActiveSection('notifications')} />
         </nav>
       </aside>
 
@@ -1333,6 +1450,292 @@ export function Admin() {
                   )}
                 </div>
               )}
+
+              {/* ── Analytics section ── */}
+              {activeSection === 'analytics' && (() => {
+                const activeNow = allUsers.filter(u => {
+                  const created = new Date(u.created_at).getTime()
+                  return Date.now() - created < 7 * 24 * 60 * 60 * 1000
+                }).length
+                const active30 = allUsers.filter(u => {
+                  const created = new Date(u.created_at).getTime()
+                  return Date.now() - created < 30 * 24 * 60 * 60 * 1000
+                }).length
+                const convRate = inviteCodes.length > 0 ? Math.round((inviteCodes.filter(i => i.used).length / inviteCodes.length) * 100) : 0
+                const connectionRate = totalUsers > 1 ? Math.round((connections.filter(c => c.user_a_wants_connect && c.user_b_wants_connect).length / (totalUsers / 2)) * 100) : 0
+
+                const cityDist = Object.entries(
+                  allUsers.reduce<Record<string, number>>((acc, u) => {
+                    const c = u.current_city || 'Otra'
+                    acc[c] = (acc[c] ?? 0) + 1
+                    return acc
+                  }, {})
+                ).sort((a, b) => b[1] - a[1]).slice(0, 7).map(([city, count]) => ({ city, count }))
+
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 20 }}>
+                    {/* KPI row */}
+                    <div className="grid grid-cols-4 gap-3">
+                      <OpsCard title="Nuevos (7d)" value={activeNow.toString()} sub="usuarios registrados esta semana" tone={activeNow > 0 ? 'good' : 'neutral'} />
+                      <OpsCard title="Nuevos (30d)" value={active30.toString()} sub="usuarios registrados este mes" tone="blue" />
+                      <OpsCard title="Invite conversion" value={`${convRate}%`} sub={`${inviteCodes.filter(i => i.used).length} de ${inviteCodes.length} códigos usados`} tone={convRate > 50 ? 'good' : convRate > 20 ? 'warn' : 'bad'} />
+                      <OpsCard title="Connection rate" value={`${connectionRate}%`} sub="usuarios con al menos una conexión mutual" tone={connectionRate > 30 ? 'good' : 'warn'} />
+                    </div>
+
+                    {/* Growth chart */}
+                    <Panel title="Crecimiento semanal" sub="usuarios nuevos · planes creados · conexiones">
+                      {weeklyData.length < 2 ? (
+                        <p style={{ fontSize: 13, color: '#B0AA9E' }}>Aún no hay suficientes datos históricos.</p>
+                      ) : (
+                        <ResponsiveContainer width="100%" height={220}>
+                          <AreaChart data={weeklyData} margin={{ top: 4, right: 8, left: -20, bottom: 0 }}>
+                            <defs>
+                              <linearGradient id="gUsers" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="#4A90D9" stopOpacity={0.25} />
+                                <stop offset="95%" stopColor="#4A90D9" stopOpacity={0} />
+                              </linearGradient>
+                              <linearGradient id="gPlans" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="#639922" stopOpacity={0.25} />
+                                <stop offset="95%" stopColor="#639922" stopOpacity={0} />
+                              </linearGradient>
+                              <linearGradient id="gConns" x1="0" y1="0" x2="0" y2="1">
+                                <stop offset="5%" stopColor="#854F0B" stopOpacity={0.2} />
+                                <stop offset="95%" stopColor="#854F0B" stopOpacity={0} />
+                              </linearGradient>
+                            </defs>
+                            <CartesianGrid strokeDasharray="3 3" stroke="#F0EDE8" />
+                            <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
+                            <YAxis tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
+                            <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E8E4DC', boxShadow: '0 2px 8px rgba(0,0,0,0.08)' }} />
+                            <Area type="monotone" dataKey="users" name="Usuarios" stroke="#4A90D9" strokeWidth={2} fill="url(#gUsers)" dot={false} />
+                            <Area type="monotone" dataKey="plans" name="Planes" stroke="#639922" strokeWidth={2} fill="url(#gPlans)" dot={false} />
+                            <Area type="monotone" dataKey="connections" name="Conexiones" stroke="#854F0B" strokeWidth={2} fill="url(#gConns)" dot={false} />
+                          </AreaChart>
+                        </ResponsiveContainer>
+                      )}
+                    </Panel>
+
+                    {/* City distribution */}
+                    <div className="grid grid-cols-2 gap-4">
+                      <Panel title="Distribución por ciudad" sub="usuarios activos por destino">
+                        {cityDist.length === 0 ? (
+                          <p style={{ fontSize: 13, color: '#B0AA9E' }}>Sin datos.</p>
+                        ) : (
+                          <ResponsiveContainer width="100%" height={200}>
+                            <BarChart data={cityDist} layout="vertical" margin={{ top: 0, right: 8, left: 0, bottom: 0 }}>
+                              <CartesianGrid strokeDasharray="3 3" stroke="#F0EDE8" horizontal={false} />
+                              <XAxis type="number" tick={{ fontSize: 11, fill: '#B0AA9E' }} tickLine={false} axisLine={false} />
+                              <YAxis type="category" dataKey="city" tick={{ fontSize: 11, fill: '#1A1A1A' }} tickLine={false} axisLine={false} width={90} />
+                              <Tooltip contentStyle={{ fontSize: 12, borderRadius: 8, border: '1px solid #E8E4DC' }} />
+                              <Bar dataKey="count" name="Usuarios" fill="#4A90D9" radius={[0, 4, 4, 0]} />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        )}
+                      </Panel>
+
+                      <Panel title="Embudo de activación" sub="de registro hasta conexión">
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 8 }}>
+                          {[
+                            { label: 'Registrados', value: totalUsers, pctOfTotal: 100 },
+                            { label: 'Con mindset aprobado', value: approvedUsers, pctOfTotal: totalUsers > 0 ? Math.round(approvedUsers / totalUsers * 100) : 0 },
+                            { label: 'Miembros activos', value: activeMembers, pctOfTotal: totalUsers > 0 ? Math.round(activeMembers / totalUsers * 100) : 0 },
+                            { label: 'Con invitación', value: invitedUsers, pctOfTotal: totalUsers > 0 ? Math.round(invitedUsers / totalUsers * 100) : 0 },
+                            { label: 'Con conexión mutual', value: mutualConnections, pctOfTotal: totalUsers > 0 ? Math.round(mutualConnections / totalUsers * 100) : 0 },
+                          ].map(row => (
+                            <div key={row.label}>
+                              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#1A1A1A', marginBottom: 4 }}>
+                                <span>{row.label}</span>
+                                <span style={{ fontWeight: 700 }}>{row.value} <span style={{ color: '#B0AA9E', fontWeight: 400 }}>({row.pctOfTotal}%)</span></span>
+                              </div>
+                              <div style={{ height: 6, background: '#F0EDE8', borderRadius: 999, overflow: 'hidden' }}>
+                                <div style={{ width: `${row.pctOfTotal}%`, height: '100%', background: '#4A90D9', borderRadius: 999, transition: 'width 0.5s ease' }} />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </Panel>
+                    </div>
+
+                    {/* Engagement metrics */}
+                    <Panel title="Engagement" sub="señales de calidad de la comunidad">
+                      <div className="grid grid-cols-4 gap-3">
+                        <StatCard label="planes / usuario" value={totalUsers > 0 ? (plans.length / totalUsers).toFixed(2) : '0'} sub="promedio de planes por miembro" />
+                        <StatCard label="mensajes totales" value={messageCount.toString()} sub={`${connections.length > 0 ? (messageCount / connections.length).toFixed(1) : '0'} por conexión`} />
+                        <StatCard label="ratings dados" value={ratingCount.toString()} sub={`${plans.filter(p => new Date(p.scheduled_at).getTime() < now).length} planes completados`} />
+                        <StatCard label="social sharing" value={`${pct(socialSharedConnections, mutualConnections)}`} sub={`${socialSharedConnections} de ${mutualConnections} conexiones mutuas`} />
+                      </div>
+                    </Panel>
+                  </div>
+                )
+              })()}
+
+              {/* ── Activity feed section ── */}
+              {activeSection === 'activity' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                  {activityFeed.length === 0 ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '40vh' }}>
+                      <p style={{ fontSize: 14, color: '#B0AA9E' }}>Sin actividad registrada aún.</p>
+                    </div>
+                  ) : (
+                    <div className="bg-white border border-[#E8E4DC]" style={{ borderRadius: 12, overflow: 'hidden' }}>
+                      {activityFeed.map((event, i) => {
+                        const icon = event.type === 'user_joined' ? '👤'
+                          : event.type === 'plan_created' ? '📅'
+                          : event.type === 'connection_made' ? '🤝'
+                          : event.type === 'mindset_approved' ? '✅'
+                          : event.type === 'invite_used' ? '🎟️'
+                          : '📌'
+                        const label = event.type === 'user_joined' ? 'se registró desde'
+                          : event.type === 'plan_created' ? 'creó el plan'
+                          : event.type === 'connection_made' ? 'conexión mutual'
+                          : event.type === 'mindset_approved' ? 'mindset aprobado'
+                          : event.type === 'invite_used' ? 'usó un invite'
+                          : 'acción'
+                        const bgColor = event.type === 'user_joined' ? '#EFF6FF'
+                          : event.type === 'plan_created' ? '#F3F8EC'
+                          : event.type === 'connection_made' ? '#FFF7E8'
+                          : '#F5F4F1'
+                        return (
+                          <div
+                            key={event.id}
+                            style={{
+                              display: 'flex', alignItems: 'center', gap: 14,
+                              padding: '12px 16px',
+                              borderBottom: i < activityFeed.length - 1 ? '1px solid #F0EDE8' : 'none',
+                              background: i % 2 === 0 ? 'white' : '#FAFAF7',
+                            }}
+                          >
+                            <div style={{ width: 36, height: 36, borderRadius: 10, background: bgColor, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 16, flexShrink: 0 }}>
+                              {icon}
+                            </div>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <p style={{ fontSize: 13, color: '#1A1A1A', fontWeight: 600, lineHeight: 1.3 }}>
+                                {event.user_name}
+                                <span style={{ fontWeight: 400, color: '#6F695F' }}> {label} </span>
+                                <span style={{ fontWeight: 500 }}>{event.detail}</span>
+                              </p>
+                            </div>
+                            <p style={{ fontSize: 11, color: '#B0AA9E', whiteSpace: 'nowrap', flexShrink: 0 }}>
+                              {timeAgo(event.ts)}
+                            </p>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* ── Notifications section ── */}
+              {activeSection === 'notifications' && (() => {
+                const targets: NotifTarget[] = [
+                  { label: 'Todos los usuarios', value: 'all' },
+                  { label: 'Solo miembros activos', value: 'active' },
+                  { label: 'Pendientes de aprobación', value: 'pending' },
+                  { label: 'Sin invite (mindset review)', value: 'no_invite' },
+                ]
+                const isBusy = notifStatus.type === 'sending'
+                return (
+                  <div style={{ maxWidth: 600, display: 'flex', flexDirection: 'column', gap: 16 }}>
+                    <Panel title="Enviar notificación por email" sub="se enviará via la Edge Function send-notification">
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                        {/* Target */}
+                        <div>
+                          <label style={{ fontSize: 11, fontWeight: 600, color: '#B0AA9E', textTransform: 'uppercase', letterSpacing: '0.06em', display: 'block', marginBottom: 6 }}>Destinatarios</label>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                            {targets.map(t => (
+                              <button
+                                key={t.value}
+                                onClick={() => setNotifTarget(t)}
+                                style={{
+                                  padding: '6px 14px', borderRadius: 999, fontSize: 12, fontWeight: 500, cursor: 'pointer',
+                                  background: notifTarget.value === t.value ? '#1A1A1A' : 'white',
+                                  color: notifTarget.value === t.value ? 'white' : '#B0AA9E',
+                                  border: notifTarget.value === t.value ? '1px solid #1A1A1A' : '1px solid #E8E4DC',
+                                  transition: 'all 0.15s',
+                                }}
+                              >
+                                {t.label}
+                              </button>
+                            ))}
+                          </div>
+                          <p style={{ fontSize: 11, color: '#B0AA9E', marginTop: 6 }}>
+                            {notifTarget.value === 'all' && `${totalUsers} usuarios`}
+                            {notifTarget.value === 'active' && `${activeMembers} usuarios`}
+                            {notifTarget.value === 'pending' && `${pendingUsers} usuarios`}
+                            {notifTarget.value === 'no_invite' && `${mindsetProfiles.length} usuarios`}
+                          </p>
+                        </div>
+
+                        {/* Subject */}
+                        <div>
+                          <label style={{ fontSize: 11, fontWeight: 600, color: '#B0AA9E', textTransform: 'uppercase', letterSpacing: '0.06em', display: 'block', marginBottom: 6 }}>Asunto</label>
+                          <input
+                            type="text"
+                            value={notifSubject}
+                            onChange={e => setNotifSubject(e.target.value)}
+                            placeholder="Ej: Te damos la bienvenida a Hap"
+                            disabled={isBusy}
+                            style={{ width: '100%', fontSize: 13, color: '#1A1A1A', border: '1px solid #E8E4DC', borderRadius: 8, padding: '10px 14px', outline: 'none', background: isBusy ? '#F5F4F1' : 'white', boxSizing: 'border-box' }}
+                          />
+                        </div>
+
+                        {/* Body */}
+                        <div>
+                          <label style={{ fontSize: 11, fontWeight: 600, color: '#B0AA9E', textTransform: 'uppercase', letterSpacing: '0.06em', display: 'block', marginBottom: 6 }}>Mensaje</label>
+                          <textarea
+                            value={notifBody}
+                            onChange={e => setNotifBody(e.target.value)}
+                            placeholder="Escribe el cuerpo del email aquí..."
+                            rows={6}
+                            disabled={isBusy}
+                            style={{ width: '100%', fontSize: 13, color: '#1A1A1A', border: '1px solid #E8E4DC', borderRadius: 8, padding: '10px 14px', outline: 'none', background: isBusy ? '#F5F4F1' : 'white', resize: 'vertical', fontFamily: 'inherit', boxSizing: 'border-box' }}
+                          />
+                        </div>
+
+                        {/* Status */}
+                        {notifStatus.type !== 'idle' && (
+                          <div style={{
+                            padding: '10px 14px', borderRadius: 8, fontSize: 13,
+                            background: notifStatus.type === 'sent' ? '#EAF3DE' : notifStatus.type === 'error' ? '#FCEBEB' : '#EFF6FF',
+                            color: notifStatus.type === 'sent' ? '#3B6D11' : notifStatus.type === 'error' ? '#A32D2D' : '#2A60A8',
+                          }}>
+                            {notifStatus.type === 'sending' && '⏳ Enviando...'}
+                            {notifStatus.type === 'sent' && `✓ ${notifStatus.message}`}
+                            {notifStatus.type === 'error' && `✗ ${notifStatus.message}`}
+                          </div>
+                        )}
+
+                        {/* Send button */}
+                        <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                          <button
+                            onClick={handleSendNotification}
+                            disabled={isBusy || !notifSubject.trim() || !notifBody.trim()}
+                            style={{
+                              padding: '9px 22px', borderRadius: 8, fontSize: 13, fontWeight: 600,
+                              background: (isBusy || !notifSubject.trim() || !notifBody.trim()) ? '#E8E4DC' : '#4A90D9',
+                              color: (isBusy || !notifSubject.trim() || !notifBody.trim()) ? '#B0AA9E' : 'white',
+                              border: 'none', cursor: (isBusy || !notifSubject.trim() || !notifBody.trim()) ? 'not-allowed' : 'pointer',
+                              transition: 'all 0.15s',
+                            }}
+                          >
+                            {isBusy ? 'Enviando...' : `Enviar a ${notifTarget.label}`}
+                          </button>
+                        </div>
+                      </div>
+                    </Panel>
+
+                    {/* Info panel */}
+                    <div style={{ background: '#FAFAF7', border: '1px solid #E8E4DC', borderRadius: 12, padding: 16 }}>
+                      <p style={{ fontSize: 12, color: '#6F695F', lineHeight: 1.6 }}>
+                        <strong>Nota:</strong> Los emails se envían via la Edge Function <code style={{ background: '#F0EDE8', padding: '1px 6px', borderRadius: 4, fontSize: 11 }}>send-notification</code>.
+                        Asegúrate de tener configurado el proveedor de email (Resend, SendGrid, etc.) en las variables de entorno de Supabase.
+                        Los emails incluyen el nombre del destinatario automáticamente.
+                      </p>
+                    </div>
+                  </div>
+                )
+              })()}
 
             </div>
           </>
