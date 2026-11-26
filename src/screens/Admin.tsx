@@ -164,6 +164,86 @@ function normalizeCity(city: string | null): string {
 }
 
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+function seededRandom(seed: number) {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const DEMO_NAMES = ['Lucía', 'Mateo', 'Sofía', 'Diego', 'Valeria', 'Tomás', 'Camila', 'Andrés', 'Inés', 'Pablo', 'Marta', 'Joaquín', 'Elena', 'Rafa', 'Clara', 'Nico', 'Paula', 'Álvaro', 'Julia', 'Hugo']
+const DEMO_CITIES = ['Barcelona', 'Barcelona', 'Barcelona', 'Ciudad de México', 'Ciudad de México', 'Lisboa', 'Guatemala', 'Berlin', 'Buenos Aires']
+const DEMO_ACTIVITIES = ['Café', 'Tapas', 'Museo', 'Hike', 'Sunset', 'Mercado', 'Bici', 'Jazz']
+
+function buildDemoData(now: number) {
+  const rand = seededRandom(20261126)
+  const pick = <T,>(list: T[]) => list[Math.floor(rand() * list.length)]
+  const users: UserProfile[] = []
+  const plans: AdminPlan[] = []
+  const participants: AdminParticipant[] = []
+  const connections: AdminConnection[] = []
+
+  for (let weeksAgo = 7; weeksAgo >= 0; weeksAgo--) {
+    const weekBegin = now - (weeksAgo + 1) * WEEK_MS
+    const signups = 3 + (7 - weeksAgo) + Math.floor(rand() * 3)
+    const weekUsers: UserProfile[] = []
+    for (let i = 0; i < signups; i++) {
+      const createdAt = new Date(Math.min(now - DAY_MS / 4, weekBegin + rand() * WEEK_MS)).toISOString()
+      const r = rand()
+      const u: UserProfile = {
+        id: `demo-u-${users.length}`, user_id: `demo-auth-${users.length}`,
+        display_name: `${pick(DEMO_NAMES)} (demo)`, first_name: null, last_name: null,
+        current_city: pick(DEMO_CITIES), trust_score: 50 + Math.floor(rand() * 40),
+        has_invite: rand() < 0.3, mindset_approved: weeksAgo === 0 && r < 0.4 ? null : r < 0.85 ? true : r < 0.92 ? null : false,
+        membership_status: rand() < 0.85 ? 'active' : 'trial', created_at: createdAt,
+        travel_style: null, email: null, home_city: null, is_local: rand() < 0.4, trip_end_date: null,
+      }
+      users.push(u)
+      weekUsers.push(u)
+    }
+
+    const pool = users.filter(u => u.mindset_approved)
+    const planCount = 2 + Math.floor((7 - weeksAgo) / 2) + Math.floor(rand() * 2)
+    for (let i = 0; i < planCount && pool.length > 0; i++) {
+      const creator = pick(pool)
+      const createdAt = weekBegin + rand() * WEEK_MS
+      const plan: AdminPlan = {
+        id: `demo-p-${plans.length}`, creator_id: creator.id, title: `${pick(DEMO_ACTIVITIES)} en ${normalizeCity(creator.current_city)}`,
+        activity_type: 'social', city: normalizeCity(creator.current_city), location_name: null,
+        scheduled_at: new Date(createdAt + (2 + rand() * 10) * DAY_MS).toISOString(),
+        max_participants: 4 + Math.floor(rand() * 3), status: 'open', is_hap_day: rand() < 0.25,
+        created_at: new Date(Math.min(now - DAY_MS / 4, createdAt)).toISOString(),
+      }
+      plans.push(plan)
+      const joiners = 1 + Math.floor(rand() * (plan.max_participants - 1))
+      const used = new Set([creator.id])
+      for (let j = 0; j < joiners; j++) {
+        const joiner = pick(pool)
+        if (used.has(joiner.id)) continue
+        used.add(joiner.id)
+        participants.push({ plan_id: plan.id, user_id: joiner.id, status: 'joined' })
+      }
+      if (new Date(plan.scheduled_at).getTime() < now) {
+        const attendees = [...used]
+        for (let k = 1; k < attendees.length; k++) {
+          if (rand() > 0.6) continue
+          const mutual = rand() < 0.65
+          connections.push({
+            id: `demo-c-${connections.length}`, user_a_id: attendees[0], user_b_id: attendees[k], plan_id: plan.id,
+            user_a_wants_connect: true, user_b_wants_connect: mutual, social_shared: mutual && rand() < 0.6,
+            connected_at: new Date(Math.min(now - DAY_MS / 4, new Date(plan.scheduled_at).getTime() + DAY_MS)).toISOString(),
+          })
+        }
+      }
+    }
+  }
+
+  return { users, plans, participants, connections }
+}
 
 function weekStart(ts: number): number {
   const d = new Date(ts)
@@ -333,6 +413,7 @@ export function Admin() {
 
   // Analytics
   const [hideTestAccounts, setHideTestAccounts] = useState(true)
+  const [demoMode, setDemoMode] = useState(false)
 
   // Activity
   const [activityFeed, setActivityFeed] = useState<ActivityEvent[]>([])
@@ -651,12 +732,16 @@ export function Admin() {
 
   const testAccountCount = useMemo(() => allUsers.filter(isTestAccount).length, [allUsers])
 
+  const demoData = useMemo(() => buildDemoData(now), [now])
+
   const analytics = useMemo(() => {
-    const users = hideTestAccounts ? allUsers.filter(u => !isTestAccount(u)) : allUsers
+    const demo = demoMode ? demoData : { users: [], plans: [], participants: [], connections: [] }
+    const realUsers = hideTestAccounts ? allUsers.filter(u => !isTestAccount(u)) : allUsers
+    const users = [...realUsers, ...demo.users]
     const ids = new Set(users.map(u => u.id))
-    const scopedPlans = plans.filter(p => ids.has(p.creator_id))
-    const scopedParticipants = participants.filter(p => ids.has(p.user_id) && p.status !== 'cancelled')
-    const scopedConnections = connections.filter(c => ids.has(c.user_a_id) && ids.has(c.user_b_id))
+    const scopedPlans = [...plans, ...demo.plans].filter(p => ids.has(p.creator_id))
+    const scopedParticipants = [...participants, ...demo.participants].filter(p => ids.has(p.user_id) && p.status !== 'cancelled')
+    const scopedConnections = [...connections, ...demo.connections].filter(c => ids.has(c.user_a_id) && ids.has(c.user_b_id))
     const mutual = scopedConnections.filter(c => c.user_a_wants_connect && c.user_b_wants_connect)
 
     const weekly: WeekBucket[] = []
@@ -718,7 +803,7 @@ export function Admin() {
       socialShared: mutual.filter(c => c.social_shared).length,
       connectionsCount: scopedConnections.length,
     }
-  }, [allUsers, connections, hideTestAccounts, inviteCodes, now, participants, plans])
+  }, [allUsers, connections, demoData, demoMode, hideTestAccounts, inviteCodes, now, participants, plans])
 
   function toggleSort(col: SortColumn) {
     if (sortColumn === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc')
@@ -1537,13 +1622,27 @@ export function Admin() {
                     {/* Test account toggle */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <p style={{ fontSize: 12, color: '#6F695F' }}>
-                        {a.users.length} usuarios reales{hideTestAccounts && testAccountCount > 0 ? ` · ${testAccountCount} cuentas de prueba excluidas` : ''}
+                        {a.users.length - (demoMode ? demoData.users.length : 0)} usuarios reales
+                        {hideTestAccounts && testAccountCount > 0 ? ` · ${testAccountCount} cuentas de prueba excluidas` : ''}
+                        {demoMode ? ` · ${demoData.users.length} usuarios demo` : ''}
                       </p>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#1A1A1A', cursor: 'pointer' }}>
-                        <input type="checkbox" checked={hideTestAccounts} onChange={e => setHideTestAccounts(e.target.checked)} />
-                        Excluir cuentas de prueba
-                      </label>
+                      <div style={{ display: 'flex', gap: 16 }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#1A1A1A', cursor: 'pointer' }}>
+                          <input type="checkbox" checked={demoMode} onChange={e => setDemoMode(e.target.checked)} />
+                          Modo demo
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: '#1A1A1A', cursor: 'pointer' }}>
+                          <input type="checkbox" checked={hideTestAccounts} onChange={e => setHideTestAccounts(e.target.checked)} />
+                          Excluir cuentas de prueba
+                        </label>
+                      </div>
                     </div>
+
+                    {demoMode && (
+                      <div style={{ padding: '10px 14px', borderRadius: 10, fontSize: 13, fontWeight: 600, background: '#F3EEFF', color: '#5B3FA8', border: '1px solid #DCD0F7' }}>
+                        Modo demo activo: estas gráficas mezclan los datos reales con actividad ficticia de las últimas 8 semanas. Nada se guarda en la base de datos.
+                      </div>
+                    )}
 
                     {/* Health alerts */}
                     {a.alerts.length > 0 && (
